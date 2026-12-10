@@ -35,7 +35,7 @@ Files and log lines are then bounded by date. IIS writes one log file per day wi
 | P1 IIS W3C logs | Ten request shapes: the leading curly-quote `,1)` break-out, `Shared Sub New` plus `HttpContext.Current.Response`, the `Sub R(__ctrl)` wrapper tail, three-or-more dot segments into `WinSxS\...aspnet_webadmin...\default.aspx`, the `X-Marker` header, `WScript.Shell`, the `NEMESIIS` marker family, and `o_xxxxxx.txt` read-backs. Each line is URI-decoded up to three times before matching, because the payload is double-encoded. |
 | P2 HTTPERR | The same shapes where HTTP.sys rejected the request before IIS logged it: URL length, bad request, and the `...` segment patterns. |
 | P3 Temp artifacts | `o_<6>.txt` (command output redirect), `KB<digits>.tmp` (`whoami` output), and a short list of named payloads: `svchost.exe`, `gp.exe`, `nm-helper.exe`, `install.ps1`. |
-| P4 Processes | Children of `w3wp.exe`, known payload process names, `nw.exe` running from a staging directory, and command lines matching post-exploitation patterns such as `findstr machineKey`, `reg query` against ASP.NET keys, or the `169.254.169.254` metadata endpoint. |
+| P4 Processes | Children of `w3wp.exe` (Exchange cmdlet runners scored low), known payload process names, `nw.exe` running from a staging directory, and command lines matching post-exploitation patterns such as `findstr machineKey`, `reg query` against ASP.NET keys, or the `169.254.169.254` metadata endpoint. |
 | P5 Network | Established connections to the published infrastructure addresses and DNS cache entries for the associated domains. |
 
 Two behaviours worth calling out. A single PowerShell process being present is not suspicious, because the script itself is one. The script counts its own process ID and asks the analyst to close other PowerShell windows, then flags only a genuine second instance at low weight. And an `o_xxxxxx.txt` read-back in the logs is scored as host evidence at 25, because fetching that file only makes sense if a command ran and wrote it.
@@ -50,7 +50,7 @@ Two behaviours worth calling out. A single PowerShell process being present is n
 | D4 Time correlation | Files created or modified within a configurable window (default 120 seconds) of an exploit request, excluding known noise extensions. |
 | D5 TDGate implant | A recursive walk for `nw.exe` and `.dsync_rs.cache`, with hashing and string matching for `td-enc-v1`, `td-gate.local`, `td-tun.local`, `888317.xyz` and `Dadian1000`. |
 | D6 Process telemetry | Security 4688 and Sysmon events 1, 11 and 23 for `w3wp.exe` children, plus the `vbc.exe` pattern: ASP.NET compiles occur in pairs, once at the attacker's request and once for the legitimate site. |
-| D7 Persistence | Web shells (recent files in a web root containing two or more execution primitives), local accounts with a password set inside the window, scheduled tasks registered inside the window, and IIS global modules whose image sits outside `System32\inetsrv`. |
+| D7 Persistence | Web shells (recent files in a web root containing two or more execution primitives, three in vendor directories), local accounts with a password set inside the window, scheduled tasks registered inside the window, and IIS global modules whose image sits outside `System32\inetsrv`. |
 | D8 Machine key exposure | Access to ASP.NET config files, the presence of `AutoGenKeys`, and a reminder that patching does not invalidate keys an attacker already copied. |
 
 ## Patch verification
@@ -63,19 +63,31 @@ The script also checks for a pending reboot, and it inspects the `System.Web.dll
 
 For iis2bleed it compares the OS build and UBR against the published fixed-build table. Windows Server 2016 (build 14393) is not in that table, so the script reports it as unpatched and appends a note that no Server 2016 fix exists yet, rather than implying the host is simply out of date.
 
+## Server roles
+
+The same script runs on plain web servers, RD Gateway hosts and Exchange servers, and those roles look different on the wire. It detects the role from the Exchange setup registry key, `RpcProxy.dll`, and the web roots it discovered, printing the result in the banner; `-Role Exchange`, `-Role RDGateway` or `-Role IIS` overrides detection when a host is unusual.
+
+Exchange matters most. Control Panel and OWA execute Exchange cmdlets by starting `powershell.exe` from `w3wp.exe`, which is indistinguishable at the process level from the pattern this flaw produces. On an Exchange host, a PowerShell child scores 3 instead of 35 when its command line references Exchange, and stays at full weight otherwise: `Get-ExchangeServer | fl` is expected, `whoami` or a download cradle is not. `cmd.exe` from a worker is never treated as expected.
+
+RD Gateway hosts write RAS session files such as `OProcSessId.dat` into `C:\Windows\Temp` whenever sessions start, so those are excluded from time correlation. Vendor page directories, meaning Exchange `ClientAccess` and `FrontEnd`, `C:\Windows\Web` for RDWeb and `RpcProxy` for the gateway, are patched in place and therefore need three execution primitives rather than two before a web shell finding is raised, and never produce age-only findings.
+
 ## Scoring
 
 Only host-category findings are scored. Each finding carries a weight: a TDGate hash match or a generated-source payload match is 45, a 4663 carrier read 40, a web shell 40, a connection to published infrastructure 35, a name-only `nw.exe` in temp 10. Findings are grouped by check name, the highest weight in each group counts, and the groups are summed to a maximum of 100. Because the maximum per group is used, a host with four hundred correlated files does not outrank a host with one confirmed carrier read.
 
 The thresholds are 25 or more for `PROBABLE COMPROMISE` and 10 or more for `SUSPICIOUS`. Both numbers are visible in the output next to the contributing checks, so a reader can see exactly which two findings produced the score.
 
-## Three false-positive traps
+## Five false-positive traps
 
 Building this surfaced three problems that are worth knowing about before writing your own version.
 
 **Name-only matching is nearly worthless.** `nw.exe` is also the NW.js runtime filename, and a `.dsync_rs.cache` can be left over from unrelated software. Both are reported at medium weight and only escalate when the hash matches or the embedded strings are present.
 
 **Old timestamps are not evasion.** No vendor reporting on this campaign describes timestomping; the only timestomp reference in the surrounding research belongs to an unrelated campaign. A 2016 file in `C:\Windows\Temp` with the right name is a pre-existing file, and treating it as an artifact buries the real findings. Files outside the inspection window are not read at all now.
+
+**Generic .NET type names are not payload markers.** A compiled page assembly contains `HttpResponse` by definition, and `MachineName` appears wherever machine keys are handled. Requiring two of those produced a 45-point finding against a perfectly ordinary RDWeb page assembly that had just been recompiled by a .NET update. Only payload-specific strings raise a finding now.
+
+**Time correlation collapses under sustained attack.** With 516 requests spread across six hours, "a file appeared within 120 seconds of a request" describes the whole afternoon, not a specific event. Files that sit inside a burst of more than six requests are skipped, and each finding records how many requests shared its window so a reader can judge the specificity.
 
 **`-Include` behaves differently on PowerShell 5.1.** Combined with `-LiteralPath`, it can return every file in the tree instead of the matching ones, which caused unrelated system shortcuts to be labelled as implant artifacts. Both recursive scans now filter by name and extension with explicit `Where-Object` comparisons that behave identically on 5.1 and 7.x.
 
@@ -85,6 +97,7 @@ Building this surfaced three problems that are worth knowing about before writin
 powershell.exe -ExecutionPolicy Bypass -File .\NemesIIS-Hunt.ps1
 powershell.exe -ExecutionPolicy Bypass -File .\NemesIIS-Hunt.ps1 -SkipDeep
 powershell.exe -ExecutionPolicy Bypass -File .\NemesIIS-Hunt.ps1 -DaysBack 30 -LogSince 2026-11-01 -FileSince 2026-11-01 -OutputDir D:\IR
+powershell.exe -ExecutionPolicy Bypass -File .\NemesIIS-Hunt.ps1 -Role Exchange -SkipDeep
 ```
 
 It writes three files to `-OutputDir` and nothing else: a findings CSV, an evidence CSV holding every matched request line, and a text summary. Local administrator rights are needed for the Security log, Sysmon and process module inspection; without them those sections report that telemetry was unavailable instead of reporting nothing found.
