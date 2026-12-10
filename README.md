@@ -1,8 +1,3 @@
-# NemeSIIS
-AI Generated PowerShell script to check for signs of NemeSIIS infection
-
-This ReadMe file was also almost entirely AI generated.
-
 # Hunting NemesIIS on IIS: what a triage script can actually tell you
 
 NemesIIS (CVE-2026-142748) is a pre-authentication remote code execution flaw in classic ASP.NET on .NET Framework under IIS. It was reported by Searchlight Cyber and OpenAI on 2 December 2026, patched on 8 December, and added to the CISA KEV catalogue a day later ([Blackpoint Cyber](https://blackpointcyber.com/blog/nemesiis-exploitation-attempts-and-asp-net-machine-key-target/), [Huntress](https://www.huntress.com/blog/nemesiis-exploitation-iis-aspnet)). The companion HTTP.sys information leak, iis2bleed (CVE-2026-145705), exposes ASP.NET machine keys from the same servers.
