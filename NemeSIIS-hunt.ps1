@@ -59,7 +59,11 @@
     powershell.exe -ExecutionPolicy Bypass -File .\NemesIIS-Hunt.ps1 -DaysBack 60 -LogSince 2026-10-01 -FileSince 2026-10-01
 
 .NOTES
-    Version 5.5.0 - 2026-12-10
+    Version 5.6.0 - 2026-12-10
+    v5.6.0  Adds the two request-level markers that the published chain needs: decoded length over
+            259 characters and a cookieless session token in the path, reported separately and as
+            a full-shape HIGH when both appear with payload syntax. Adds the compile-then-shell
+            sequence: a vbc.exe compile followed within 180s by cmd/powershell from w3wp.exe.
     v5.5.0  Role awareness for Exchange, RD Gateway and plain IIS. Exchange w3wp children that run
             Exchange cmdlets are expected and score 3 instead of 35; RD Gateway RAS session files
             are ignored by time correlation; vendor web roots (RDWeb, RpcProxy, Exchange
@@ -105,7 +109,7 @@ param(
 )
 
 $ErrorActionPreference = "SilentlyContinue"
-$Script:Version = "5.5.0"
+$Script:Version = "5.6.0"
 
 if (-not $SkipPowerShellPrompt) {
     Write-Host "WARNING: close all other PowerShell windows before continuing." -ForegroundColor Yellow
@@ -632,6 +636,10 @@ foreach ($File in $LogFiles) {
 
         $IsReadback = ($Stem -match 'o_[a-z0-9]{6}\.txt$') -or ($Decoded -match '/o_[a-z0-9]{6}\.txt')
         $HasQuestion = $Stem -match '\?'
+        # The published chain needs a request long enough to break the 259-character path check and
+        # a cookieless session token in the path, which is where the injected VB text is carried.
+        $Overlong   = ($Decoded.Length -gt 259)
+        $Cookieless = [bool]($Stem -match '\([A-Za-z]\([^)]{4,}\)\)')
 
         $Request = [pscustomobject]@{
             Time         = $When
@@ -643,6 +651,9 @@ foreach ($File in $LogFiles) {
             Carrier      = $Carrier
             IsReadback   = [bool]$IsReadback
             HasQuestion  = [bool]$HasQuestion
+            Overlong     = [bool]$Overlong
+            Cookieless   = [bool]$Cookieless
+            UrlLength    = $Decoded.Length
             File         = $File.FullName
             Line         = $Hit.LineNumber
             Decoded      = (Limit-Text $Decoded 20000)
@@ -664,8 +675,20 @@ foreach ($File in $LogFiles) {
         $Range = "time unknown"
         if ($Times.Count -gt 0) { $Range = "{0} to {1}" -f $Times[0].ToString("s"), $Times[-1].ToString("s") }
         $Shapes = @($FileRequests | ForEach-Object { $_.Patterns -split "; " } | Select-Object -Unique) -join ", "
+        $FullShape = @($FileRequests | Where-Object { $_.Overlong -and $_.Cookieless })
+        $LongCount = @($FileRequests | Where-Object { $_.Overlong }).Count
+        $CookieCount = @($FileRequests | Where-Object { $_.Cookieless }).Count
+        $Extra = ""
+        if ($LongCount -gt 0)   { $Extra += "; over 259 chars: {0}" -f $LongCount }
+        if ($CookieCount -gt 0) { $Extra += "; cookieless session token: {0}" -f $CookieCount }
+        if ($FullShape.Count -gt 0) {
+            Add-Finding "IIS W3C: full published exploit shape (over 259 chars, cookieless token, payload syntax)" "HIGH" `
+                ("{0} request(s), {1}; first from {2} with {3} chars; shapes: {4}" -f `
+                 $FullShape.Count, $Range, $FullShape[0].ClientIp, $FullShape[0].UrlLength, (Limit-Text $Shapes 160)) `
+                $File.FullName "Attempt" 12
+        }
         Add-Finding "IIS W3C: exploitation ATTEMPTS (not proof of compromise)" "MEDIUM" `
-            ("{0} request(s), {1}; shapes: {2}" -f $FileRequests.Count, $Range, (Limit-Text $Shapes 220)) `
+            ("{0} request(s), {1}{2}; shapes: {3}" -f $FileRequests.Count, $Range, $Extra, (Limit-Text $Shapes 180)) `
             $File.FullName "Attempt" 8
     }
 }
@@ -1260,6 +1283,9 @@ if ($RunDeep) {
     Write-Host "[D6] Security 4688 and Sysmon 1/11/23..." -ForegroundColor Cyan
     $ChildRegex = 'whoami\.exe|hostname\.exe|ipconfig\.exe|tasklist\.exe|netstat\.exe|net1?\.exe|route\.exe|cmd\.exe|powershell\.exe|certutil\.exe|curl\.exe|bitsadmin\.exe|reg\.exe|findstr\.exe|cscript\.exe|mshta\.exe|wmic\.exe|systeminfo\.exe'
     $Script:VbcCount = 0
+    $Script:VbcTimes = New-Object System.Collections.Generic.List[datetime]
+    $Script:ShellEvents = New-Object System.Collections.Generic.List[object]
+    $Script:ProcParseErrors = 0
     $Has4688 = $false
     $HasSysmon = $false
 
@@ -1267,7 +1293,15 @@ if ($RunDeep) {
         param($When, $Parent, $Child, $CmdLine, $Source)
         if (-not $Child) { return }
         if ($Parent -and $Parent -match 'w3wp\.exe$') {
-            if ($Child -match 'vbc\.exe$') { $Script:VbcCount++; return }
+            if ($Child -match 'vbc\.exe$') {
+                $Script:VbcCount++
+                if ($When) { $Script:VbcTimes.Add($When) }
+                return
+            }
+            if ($When -and $Child -match '(?i)(cmd|powershell|pwsh|wscript|cscript|mshta)\.exe$') {
+                $Script:ShellEvents.Add([pscustomobject]@{
+                    When = $When; Child = (Split-Path $Child -Leaf); Cmd = (Limit-Text $CmdLine 160); Source = $Source })
+            }
             $Sev = "MEDIUM"; $Weight = 20
             if (($Child -match $ChildRegex) -or ($CmdLine -and $CmdLine -match $CmdRegex)) { $Sev = "HIGH"; $Weight = 40 }
             if (Test-BenignW3wpChild (Split-Path $Child -Leaf) $CmdLine) { $Sev = "LOW"; $Weight = 3 }
@@ -1283,8 +1317,11 @@ if ($RunDeep) {
         $SecEvents = @(Get-WinEvent -FilterHashtable @{ LogName = "Security"; Id = 4688; StartTime = $StartTime } -MaxEvents 50000 -ErrorAction Stop)
         $Has4688 = $SecEvents.Count -gt 0
         foreach ($Evt in $SecEvents) {
-            $D = Get-EventData $Evt
-            Test-ProcessRecord $Evt.TimeCreated $D["ParentProcessName"] $D["NewProcessName"] $D["CommandLine"] "Security 4688"
+            # One malformed record must not abort the rest of the log.
+            try {
+                $D = Get-EventData $Evt
+                Test-ProcessRecord $Evt.TimeCreated $D["ParentProcessName"] $D["NewProcessName"] $D["CommandLine"] "Security 4688"
+            } catch { $Script:ProcParseErrors++ }
         }
     } catch { }
 
@@ -1292,15 +1329,40 @@ if ($RunDeep) {
         $SysEvents = @(Get-WinEvent -FilterHashtable @{ LogName = "Microsoft-Windows-Sysmon/Operational"; Id = 1; StartTime = $StartTime } -MaxEvents 50000 -ErrorAction Stop)
         $HasSysmon = $true
         foreach ($Evt in $SysEvents) {
-            $D = Get-EventData $Evt
-            Test-ProcessRecord $Evt.TimeCreated $D["ParentImage"] $D["Image"] $D["CommandLine"] "Sysmon 1"
+            try {
+                $D = Get-EventData $Evt
+                Test-ProcessRecord $Evt.TimeCreated $D["ParentImage"] $D["Image"] $D["CommandLine"] "Sysmon 1"
+            } catch { $Script:ProcParseErrors++ }
         }
     } catch { }
+
+    # The published chain compiles VB twice, then runs a command. A shell start preceded by a
+    # compile in the same worker is the sequence itself, not two unrelated events.
+    if ($Script:ShellEvents.Count -gt 0 -and $Script:VbcTimes.Count -gt 0) {
+        $Shells = @($Script:ShellEvents | Sort-Object When |
+            Group-Object { "{0}|{1}" -f $_.When.Ticks, $_.Child } | ForEach-Object { $_.Group[0] })
+        $Chained = @()
+        foreach ($E in $Shells) {
+            $Prior = @($Script:VbcTimes | Where-Object { $_ -le $E.When -and ($E.When - $_).TotalSeconds -le 180 })
+            if ($Prior.Count -ge 1) { $Chained += $E }
+        }
+        if ($Chained.Count -gt 0) {
+            Add-Finding "Compile-then-shell sequence: vbc.exe then a command shell, both from w3wp.exe" "HIGH" `
+                ("{0} shell start(s) preceded by a VB compile within 180s; first {1} at {2} ({3}); {4} compile event(s) total" -f `
+                 $Chained.Count, $Chained[0].Child, $Chained[0].When, $Chained[0].Cmd, $Script:VbcTimes.Count) `
+                $Chained[0].Source "Host" 45
+        }
+    }
 
     if ($Script:VbcCount -gt 0) {
         Add-Finding "vbc.exe started by w3wp.exe (compiles occur in pairs per request)" "MEDIUM" `
             ("{0} event(s); normal for first-request compilation, suspicious if correlated with exploit requests" -f $Script:VbcCount) `
             "vbc.exe" "Host" 12
+    }
+
+    if ($Script:ProcParseErrors -gt 0) {
+        Add-Finding "Process event records could not be parsed" "LOW" `
+            ("{0} record(s) skipped; process evidence may be incomplete" -f $Script:ProcParseErrors) "Telemetry" "Info" 0
     }
 
     if (-not $Has4688 -and -not $HasSysmon) {
